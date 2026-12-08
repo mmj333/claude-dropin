@@ -135,6 +135,7 @@ decrypt_blob() {
 }
 
 # cleanup_stale_new CONFIG_DIR — remove any claude.age.new left by a crashed encrypt.
+# (Safe: encrypt_blob only renames .new into place after it is complete + synced.)
 cleanup_stale_new() {
   local config_dir="$1"
   rm -f "$config_dir/claude.age.new"
@@ -143,13 +144,46 @@ cleanup_stale_new() {
 # encrypt_blob AGE_BIN CONFIG_DIR SCRATCH
 #   Tar scratch contents, encrypt to recipient.pub, atomic-swap into config/claude.age.
 #   No passphrase needed (public-key recipient).
+#
+#   SAFETY: this is called from `if encrypt_blob ...` in run.sh's cleanup trap,
+#   where `set -e` is suspended. Every step therefore checks its own status —
+#   a failed/partial encrypt must NEVER replace the last good claude.age.
+#   The previous blob is kept as claude.age.bak, and everything is fsync'd
+#   before the swap so a yanked USB stick can't leave a half-written blob.
 encrypt_blob() {
   local age_bin="$1" config_dir="$2" scratch="$3"
+  local blob="$config_dir/claude.age" new="$config_dir/claude.age.new"
   local recipient
-  recipient="$(cat "$config_dir/recipient.pub")"
-  tar -C "$scratch" -cf - . \
-    | "$age_bin" -e -r "$recipient" -o "$config_dir/claude.age.new"
-  mv -f "$config_dir/claude.age.new" "$config_dir/claude.age"
+  recipient="$(cat "$config_dir/recipient.pub")" || return 1
+  if [[ -z "$recipient" ]]; then
+    echo "ERROR: $config_dir/recipient.pub is empty." >&2
+    return 1
+  fi
+  # Refuse to save an empty/partial scratch over real state.
+  if [[ ! -d "$scratch/claude" ]]; then
+    echo "ERROR: $scratch has no claude/ dir — refusing to overwrite $blob." >&2
+    return 1
+  fi
+  rm -f "$new"
+  tar -C "$scratch" -cf - . | "$age_bin" -e -r "$recipient" -o "$new"
+  local rc=("${PIPESTATUS[@]}")
+  if [[ "${rc[0]}" != 0 || "${rc[1]}" != 0 ]]; then
+    echo "ERROR: encrypt failed (tar rc=${rc[0]}, age rc=${rc[1]}). $blob left untouched." >&2
+    rm -f "$new"
+    return 1
+  fi
+  if [[ ! -s "$new" ]] || ! head -c 21 "$new" | grep -q '^age-encryption.org/v1'; then
+    echo "ERROR: $new is empty or not an age file. $blob left untouched." >&2
+    rm -f "$new"
+    return 1
+  fi
+  sync "$new" 2>/dev/null || sync
+  if [[ -f "$blob" ]]; then
+    cp -f "$blob" "$blob.bak" && sync "$blob.bak" 2>/dev/null
+  fi
+  mv -f "$new" "$blob" || return 1
+  # Flush the rename (directory entry) too — matters on FAT USB sticks.
+  sync "$config_dir" 2>/dev/null || sync
 }
 
 # shred_dir DIR — best-effort secure wipe of regular files, then rm -rf.

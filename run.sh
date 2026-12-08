@@ -38,6 +38,9 @@ DECRYPTED=0
 
 cleanup() {
   local ec=$?
+  # Never let errexit abort the save — e.g. after a terminal hang-up (HUP),
+  # writes to the dead tty fail and would otherwise kill us before encrypting.
+  set +e
   if [[ -d "$SCRATCH" ]]; then
     if [[ "$DECRYPTED" == "1" ]]; then
       echo "==> Re-encrypting session state..." >&2
@@ -52,17 +55,26 @@ cleanup() {
       # Decrypt failed — scratch is empty or partial. Do NOT re-encrypt
       # (would overwrite the legit blob with empty/attacker-keyed state).
       shred_dir "$SCRATCH"
+      if [[ "$ec" != 0 && -f "$CONFIG_DIR/claude.age.bak" ]]; then
+        echo "  Couldn't unlock config. If the passphrase was right, claude.age may be" >&2
+        echo "  damaged; the previous save is config/claude.age.bak:" >&2
+        echo "    cp config/claude.age.bak config/claude.age   # then run again" >&2
+      fi
     fi
   fi
   exit "$ec"
 }
-trap cleanup EXIT INT TERM
+# HUP too: closing the terminal window must still re-encrypt, not lose the session.
+trap cleanup EXIT INT TERM HUP
 
 # ── Decrypt ───────────────────────────────────────────────────────────
 echo "==> Unlocking config..." >&2
 decrypt_blob "$AGE_BIN" "$CONFIG_DIR" "$SCRATCH" \
   "$PLUGIN_DIR" "$AGE_KEYGEN" "${CLAUDE_DROPIN_PASSPHRASE:-}"
 DECRYPTED=1
+# Tag the scratch with the config it belongs to, so eject.sh never saves
+# another install's (or a stale) scratch over this config.
+cp -f "$CONFIG_DIR/recipient.pub" "$SCRATCH/.dropin-recipient"
 
 # ── Env setup ─────────────────────────────────────────────────────────
 export CLAUDE_CONFIG_DIR="$SCRATCH/claude"
